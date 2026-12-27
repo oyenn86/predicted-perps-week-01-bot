@@ -240,7 +240,7 @@ def tick(dry_run=False):
         last = datetime.fromisoformat(state["last_order_at"])
         hours_since = (datetime.now(timezone.utc) - last).total_seconds() / 3600
     plan = plan_orders(equity, current, weights, prices,
-                       force_after_hours=10, hours_since_order=hours_since)
+                       force_after_hours=6, hours_since_order=hours_since)
     print(f"{now_iso()} equity={equity:.2f} positions={current} "
           f"weights={{ {', '.join(f'{s}:{w:+.3f}' for s, w in weights.items())} }} "
           f"prices={prices} source={source} plan={len(plan)}", flush=True)
