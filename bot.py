@@ -170,7 +170,11 @@ def position_notionals(positions):
 
 
 def fmt_qty(qty):
-    return f"{qty:.6f}".rstrip("0").rstrip(".") or "0"
+    # Venue qty increment is 0.0001 for these perps; floor to 4dp so the
+    # order never exceeds the planned notional.
+    import math
+    floored = math.floor(qty * 10000) / 10000
+    return f"{floored:.4f}".rstrip("0").rstrip(".") or "0"
 
 
 def send(api, state, body, dry_run):
@@ -187,7 +191,7 @@ def send(api, state, body, dry_run):
               flush=True)
         state["pending"] = None
         save_state(state)
-        return False
+        return "refused"
     except Exception as exc:
         print(f"order {body['client_order_id']} transport error, kept pending "
               f"for identical retry: {exc}", flush=True)
@@ -238,8 +242,10 @@ def tick(dry_run=False):
         body = {"client_order_id": f"mf1.{commit8}.{next_seq() if not dry_run else 0}",
                 "symbol": sym, "asset_class": "crypto", "side": side,
                 "type": "market", "time_in_force": "gtc", "qty": fmt_qty(qty)}
-        if not send(api, state, body, dry_run):
-            break  # keep ordering/pending semantics simple; next tick resumes
+        outcome = send(api, state, body, dry_run)
+        if outcome is False:
+            break  # transport error: pending kept, next tick retries identically
+        # a venue refusal of one leg does not block the other legs
     state["last_tick"] = now_iso()
     state["last_equity"] = equity
     if not dry_run:
