@@ -169,12 +169,18 @@ def position_notionals(positions):
     return out
 
 
-def fmt_qty(qty):
-    # Venue qty increment is 0.0001 for these perps; floor to 4dp so the
-    # order never exceeds the planned notional.
+QTY_DECIMALS = {"BTC-PERP.HYPERLIQUID": 4, "ETH-PERP.HYPERLIQUID": 4,
+                "SOL-PERP.HYPERLIQUID": 2}
+
+
+def fmt_qty(qty, symbol=None):
+    # Venue qty increments differ per perp (SOL steps 0.01, ETH 0.0001);
+    # floor to the symbol's decimals so orders are accepted and never
+    # exceed the planned notional.
     import math
-    floored = math.floor(qty * 10000) / 10000
-    return f"{floored:.4f}".rstrip("0").rstrip(".") or "0"
+    decimals = QTY_DECIMALS.get(symbol, 4)
+    floored = math.floor(qty * 10 ** decimals) / 10 ** decimals
+    return f"{floored:.{decimals}f}".rstrip("0").rstrip(".") or "0"
 
 
 def send(api, state, body, dry_run):
@@ -241,7 +247,7 @@ def tick(dry_run=False):
     for sym, side, notional, qty in plan:
         body = {"client_order_id": f"mf1.{commit8}.{next_seq() if not dry_run else 0}",
                 "symbol": sym, "asset_class": "crypto", "side": side,
-                "type": "market", "time_in_force": "gtc", "qty": fmt_qty(qty)}
+                "type": "market", "time_in_force": "gtc", "qty": fmt_qty(qty, sym)}
         outcome = send(api, state, body, dry_run)
         if outcome is False:
             break  # transport error: pending kept, next tick retries identically
