@@ -101,42 +101,109 @@ class Api:
         return self._once(BASES[0], "POST", "/v1/orders", body)
 
 
+def _get_json(url, payload=None, tries=2):
+    """Public price GET/POST with retry; 429/451/5xx are source failures."""
+    last = None
+    for attempt in range(tries):
+        try:
+            data = json.dumps(payload).encode() if payload is not None else None
+            req = urllib.request.Request(url, data=data, headers={
+                "Accept": "application/json", "Content-Type": "application/json",
+                "User-Agent": UA, "Connection": "close"})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                return json.loads(r.read().decode())
+        except Exception as exc:
+            last = exc
+            if attempt + 1 < tries:
+                time.sleep(1.5 * (attempt + 1))
+    raise last
+
+
 def hyperliquid_closes(coin, hours=96):
     end = int(time.time() * 1000)
-    payload = {"type": "candleSnapshot",
-               "req": {"coin": coin, "interval": "1h",
-                       "startTime": end - hours * 3600_000, "endTime": end}}
-    req = urllib.request.Request(
-        "https://api.hyperliquid.xyz/info", data=json.dumps(payload).encode(),
-        headers={"Content-Type": "application/json", "User-Agent": UA,
-                 "Connection": "close"})
-    with urllib.request.urlopen(req, timeout=20) as r:
-        rows = json.loads(r.read().decode())
+    rows = _get_json("https://api.hyperliquid.xyz/info",
+                     {"type": "candleSnapshot",
+                      "req": {"coin": coin, "interval": "1h",
+                              "startTime": end - hours * 3600_000, "endTime": end}})
     return [float(row["c"]) for row in rows]
 
 
+def coinbase_closes(coin, hours=96):
+    rows = _get_json("https://api.exchange.coinbase.com/products/"
+                     f"{coin}-USD/candles?granularity=3600")
+    # [time, low, high, open, close, volume], newest first
+    return [float(row[4]) for row in reversed(rows)][-hours:]
+
+
+def okx_closes(coin, hours=96):
+    body = _get_json("https://www.okx.com/api/v5/market/candles"
+                     f"?instId={coin}-USDT&bar=1H&limit={hours}")
+    # [ts, open, high, low, close, ...], newest first
+    return [float(row[4]) for row in reversed(body.get("data") or [])]
+
+
+def kraken_closes(coin, hours=96):
+    pair = {"BTC": "XBTUSD", "ETH": "ETHUSD", "SOL": "SOLUSD"}[coin]
+    body = _get_json("https://api.kraken.com/0/public/OHLC"
+                     f"?pair={pair}&interval=60")
+    if body.get("error"):
+        raise RuntimeError(f"kraken error {body['error']}")
+    rows = next(v for k, v in (body.get("result") or {}).items() if k != "last")
+    return [float(row[4]) for row in rows][-hours:]
+
+
+def bitstamp_closes(coin, hours=96):
+    body = _get_json(f"https://www.bitstamp.net/api/v2/ohlc/{coin.lower()}usd/"
+                     f"?step=3600&limit={hours}")
+    return [float(row["close"]) for row in body["data"]["ohlc"]]
+
+
 def binance_closes(coin, hours=96):
-    url = (f"https://api.binance.com/api/v3/klines?symbol={coin}USDT"
-           f"&interval=1h&limit={hours}")
-    req = urllib.request.Request(url, headers={"User-Agent": UA, "Connection": "close"})
-    with urllib.request.urlopen(req, timeout=20) as r:
-        rows = json.loads(r.read().decode())
+    rows = _get_json(f"https://api.binance.com/api/v3/klines?symbol={coin}USDT"
+                     f"&interval=1h&limit={hours}", tries=1)
     return [float(row[4]) for row in rows]
+
+
+PRICE_SOURCES = (("hyperliquid", hyperliquid_closes),
+                 ("coinbase", coinbase_closes),
+                 ("okx", okx_closes),
+                 ("kraken", kraken_closes),
+                 ("bitstamp", bitstamp_closes),
+                 ("binance", binance_closes))
 
 
 def fetch_closes():
     closes, source = {}, {}
     for sym, coin in COINS.items():
-        for name, fn in (("hyperliquid", hyperliquid_closes),
-                         ("binance", binance_closes)):
+        for name, fn in PRICE_SOURCES:
             try:
-                series = fn(coin)
+                series = [p for p in fn(coin) if p > 0]
                 if len(series) >= 50:
                     closes[sym], source[sym] = series, name
                     break
+                print(f"price source {name} {coin} short: {len(series)} bars",
+                      flush=True)
             except Exception as exc:
                 print(f"price source {name} {coin} failed: {exc}", flush=True)
     return closes, source
+
+
+def position_prices(positions):
+    """Mark price implied by open positions: last-resort price so a forced
+    order can still be sized when every public candle source is down."""
+    out = {}
+    for p in positions.get("items", []):
+        sym = p.get("symbol")
+        if sym not in COINS:
+            continue
+        mark = p.get("mark_price") or p.get("entry_price")
+        if mark:
+            out[sym] = abs(float(mark))
+            continue
+        qty, value = p.get("qty"), p.get("market_value") or p.get("notional")
+        if qty and value:
+            out[sym] = abs(float(value) / float(qty))
+    return {s: p for s, p in out.items() if p > 0}
 
 
 def account_equity(account):
@@ -234,6 +301,9 @@ def tick(dry_run=False):
     current = position_notionals(positions)
     closes, source = fetch_closes()
     prices = {s: c[-1] for s, c in closes.items() if c}
+    for sym, mark in position_prices(positions).items():
+        prices.setdefault(sym, mark)
+        source.setdefault(sym, "position-mark")
     weights = target_weights(closes, equity)
     hours_since = None
     if state.get("last_order_at"):

@@ -42,6 +42,24 @@ class StrategyTests(unittest.TestCase):
             self.assertEqual(side, "buy")
             self.assertAlmostEqual(qty * PRICES[sym], notional, places=4)
 
+    def test_short_plan_insufficient_data_and_dust_floor(self):
+        # Fewer than 50 closes is not a signal, and missing series stay flat.
+        self.assertEqual(trend_score(series(0.01, n=20)), 0.0)
+        self.assertTrue(all(w == 0.0 for w in target_weights({}, 100000.0).values()))
+        # A -10% target from flat sells in <=8% chunks, mirroring the long case.
+        plan = plan_orders(100000.0, {}, {"BTC-PERP.HYPERLIQUID": -0.10}, PRICES)
+        self.assertEqual(len(plan), 2)
+        self.assertTrue(all(side == "sell" for _, side, _, _ in plan))
+        # Forced activity guarantees one dust-floor order toward target
+        # even when the delta itself is under the dust floor, so the
+        # fills gate cannot stall in a flat week.
+        plan = plan_orders(100000.0, {"BTC-PERP.HYPERLIQUID": 9700.0},
+                           {"BTC-PERP.HYPERLIQUID": 0.10}, PRICES,
+                           force_after_hours=10, hours_since_order=11)
+        self.assertEqual(len(plan), 1)
+        self.assertEqual(plan[0][1], "buy")
+        self.assertAlmostEqual(plan[0][2], 400.0)
+
     def test_forced_activity_after_quiet_hours(self):
         weights = {"BTC-PERP.HYPERLIQUID": 0.10}
         plan = plan_orders(100000.0, {"BTC-PERP.HYPERLIQUID": 9500.0}, weights,

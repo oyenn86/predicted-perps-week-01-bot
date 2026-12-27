@@ -106,4 +106,21 @@ def plan_orders(equity, current_notional, weights, prices, force_after_hours=Non
             orders.append((sym, "buy" if chunk > 0 else "sell",
                            abs(chunk), abs(chunk) / price))
             remaining -= chunk
+    if forced and not orders and equity > 0:
+        # Guarantee the activity gate: one dust-floor order on the leg
+        # closest to target, toward target (or trimming a long / covering
+        # a short when already on target, never adding past the cap).
+        priced = [s for s in CAPS if prices.get(s, 0) > 0]
+        if priced:
+            sym = max(priced, key=lambda s: abs(
+                weights.get(s, 0.0) * equity - current_notional.get(s, 0.0)))
+            delta = weights.get(sym, 0.0) * equity - current_notional.get(sym, 0.0)
+            if delta != 0:
+                chunk = math.copysign(MIN_ORDER_FRAC * equity, delta)
+            else:
+                chunk = (-MIN_ORDER_FRAC * equity
+                         if current_notional.get(sym, 0.0) > 0
+                         else MIN_ORDER_FRAC * equity)
+            orders.append((sym, "buy" if chunk > 0 else "sell",
+                           abs(chunk), abs(chunk) / prices[sym]))
     return orders
